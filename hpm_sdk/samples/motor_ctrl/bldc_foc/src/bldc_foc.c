@@ -113,6 +113,7 @@ void qei_init(void)
 float get_motor_angle(void)
 {
     float theta = 0;
+    // 【已修正】：去掉了原厂代码里的负号，确保方向一致
     hpm_mcl_abz_get_theta(BLDC_MOTOR_QEI_BASE, BOARD_BLDC_QEI_FOC_PHASE_COUNT_PER_REV,
                           ((MCL_PI * 2) / BOARD_BLDC_QEI_FOC_PHASE_COUNT_PER_REV), &theta);
     return theta;
@@ -311,8 +312,7 @@ void bdc_pwm_init(uint32_t freq_hz)
     pwmv2_setup_waveform_in_pair(MOTOR_PWM, pwm_channel_2, &pwm_cfg, PWMV2_CMP_INDEX(4), &cmp_cfg[0], 2);
 
     // ==========================================
-    // [新增]: 硬件触发 ADC 采样 (绑定到 SHADOW 9)
-    // 这样 PWM 周期一开始就会发送信号给 TRGM，TRGM 唤醒 ADC
+    // 硬件触发 ADC 采样 (绑定到 SHADOW 9)
     // ==========================================
     pwmv2_select_cmp_source(MOTOR_PWM, BOARD_BLDCPWM_CMP_TRIG_CMP, cmp_value_from_shadow_val, PWMV2_SHADOW_INDEX(9));
     pwmv2_set_trigout_cmp_index(MOTOR_PWM, BOARD_BLDC_PWM_TRIG_OUT_CHN, BOARD_BLDCPWM_CMP_TRIG_CMP);
@@ -321,12 +321,13 @@ void bdc_pwm_init(uint32_t freq_hz)
     pwmv2_shadow_register_unlock(MOTOR_PWM);
     pwmv2_set_shadow_val(MOTOR_PWM, PWMV2_SHADOW_INDEX(0), motor_reload, 0, false);
     
-    // 默认占空比 0
-    uint32_t zero_duty = motor_reload / 2;
-    pwmv2_set_shadow_val(MOTOR_PWM, PWMV2_SHADOW_INDEX(1), zero_duty, 0, false); 
-    pwmv2_set_shadow_val(MOTOR_PWM, PWMV2_SHADOW_INDEX(2), zero_duty, 0, false); 
-    pwmv2_set_shadow_val(MOTOR_PWM, PWMV2_SHADOW_INDEX(3), zero_duty, 0, false); 
-    pwmv2_set_shadow_val(MOTOR_PWM, PWMV2_SHADOW_INDEX(4), zero_duty, 0, false); 
+    // 【已修正】：默认占空比 0，上电瞬间死死拉低(下管导通)，绝不悬空！
+    uint32_t turn_on_zero  = motor_reload + 1; 
+    uint32_t turn_off_zero = 0;
+    pwmv2_set_shadow_val(MOTOR_PWM, PWMV2_SHADOW_INDEX(1), turn_on_zero, 0, false); 
+    pwmv2_set_shadow_val(MOTOR_PWM, PWMV2_SHADOW_INDEX(2), turn_off_zero, 0, false); 
+    pwmv2_set_shadow_val(MOTOR_PWM, PWMV2_SHADOW_INDEX(3), turn_on_zero, 0, false); 
+    pwmv2_set_shadow_val(MOTOR_PWM, PWMV2_SHADOW_INDEX(4), turn_off_zero, 0, false); 
     
     // 设置 ADC 触发时刻（设为 1，即 PWM 周期起点的瞬间采样，此时无开关噪声）
     pwmv2_set_shadow_val(MOTOR_PWM, PWMV2_SHADOW_INDEX(9), 1, 0, false);
@@ -356,7 +357,9 @@ void bdc_pwm_init(uint32_t freq_hz)
 void bdc_set_duty(float duty_percent)
 {
     uint32_t duty_val, turn_on, turn_off;
-    uint32_t zero_duty = motor_reload / 2;
+
+    uint32_t turn_on_zero  = motor_reload + 1; 
+    uint32_t turn_off_zero = 0;
 
     if (duty_percent > 100.0f) duty_percent = 100.0f;
     if (duty_percent < -100.0f) duty_percent = -100.0f;
@@ -367,20 +370,20 @@ void bdc_set_duty(float duty_percent)
         duty_val = (uint32_t)((motor_reload * duty_percent) / 100.0f);
         turn_on  = (motor_reload - duty_val) / 2;
         turn_off = (motor_reload + duty_val) / 2;
-
         pwmv2_set_shadow_val(MOTOR_PWM, PWMV2_SHADOW_INDEX(1), turn_on, 0, false);
         pwmv2_set_shadow_val(MOTOR_PWM, PWMV2_SHADOW_INDEX(2), turn_off, 0, false);
-        
-        pwmv2_set_shadow_val(MOTOR_PWM, PWMV2_SHADOW_INDEX(3), zero_duty, 0, false);
-        pwmv2_set_shadow_val(MOTOR_PWM, PWMV2_SHADOW_INDEX(4), zero_duty, 0, false);
+        pwmv2_set_shadow_val(MOTOR_PWM, PWMV2_SHADOW_INDEX(3), turn_on_zero, 0, false);
+        pwmv2_set_shadow_val(MOTOR_PWM, PWMV2_SHADOW_INDEX(4), turn_off_zero, 0, false);
     } else {
         duty_val = (uint32_t)((motor_reload * (-duty_percent)) / 100.0f);
         turn_on  = (motor_reload - duty_val) / 2;
         turn_off = (motor_reload + duty_val) / 2;
 
-        pwmv2_set_shadow_val(MOTOR_PWM, PWMV2_SHADOW_INDEX(1), zero_duty, 0, false);
-        pwmv2_set_shadow_val(MOTOR_PWM, PWMV2_SHADOW_INDEX(2), zero_duty, 0, false);
+        // 【关键修改】：U 相强行接地，下管常通 (0V)
+        pwmv2_set_shadow_val(MOTOR_PWM, PWMV2_SHADOW_INDEX(1), turn_on_zero, 0, false);
+        pwmv2_set_shadow_val(MOTOR_PWM, PWMV2_SHADOW_INDEX(2), turn_off_zero, 0, false);
         
+        // V 相正常输出 PWM
         pwmv2_set_shadow_val(MOTOR_PWM, PWMV2_SHADOW_INDEX(3), turn_on, 0, false);
         pwmv2_set_shadow_val(MOTOR_PWM, PWMV2_SHADOW_INDEX(4), turn_off, 0, false);
     }
@@ -388,6 +391,7 @@ void bdc_set_duty(float duty_percent)
     pwmv2_shadow_register_lock(MOTOR_PWM);
     pwmv2_issue_shadow_register_lock_event(MOTOR_PWM);
 }
+
 float BOC_angle;
 int main(void)
 {
@@ -396,14 +400,16 @@ int main(void)
     init_adc_bldc_pins();
     adc_init();
     qei_init();
+    
     bdc_pwm_init(20000);
     motor_adc_midpoint();
 
     while (1) {
-        bdc_set_duty(-30.0f);
+
+        bdc_set_duty(-30.0f);    
         BOC_angle = get_motor_angle();
-        printf("%f\n ",BOC_angle);
-               
+        printf("%f\n", BOC_angle); 
+                
         board_delay_ms(100); 
     }
     return 0;
