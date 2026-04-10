@@ -108,36 +108,13 @@ Output/Debug/Obj/bldc_foc\ -\ hpm6e00evk/sdk_sample/motor_ctrl/bldc_foc/src/bldc
  D:/Program\ Files/SEGGER/SEGGER\ Embedded\ Studio\ 8.26/include/__SEGGER_RTL_FP.h \
  ../../../../../soc/HPM6E00/HPM6E80/hpm_sysctl_drv.h \
  ../../../../../drivers/inc/hpm_pwmv2_drv.h \
- ../../../../../drivers/inc/hpm_gptmr_drv.h \
- ../../../../../drivers/inc/hpm_qeiv2_drv.h \
- ../../../../../soc/HPM6E00/HPM6E80/hpm_qeiv2_soc_drv.h \
- ../../../../../drivers/inc/hpm_uart_drv.h \
- ../../../../../drivers/inc/hpm_gpio_drv.h \
  ../../../../../components/adc/hpm_adc.h \
  ../../../../../drivers/inc/hpm_adc16_drv.h \
- ../../../../../middleware/hpm_mcl_v2/core/loop/hpm_mcl_loop.h \
+ ../../../../../middleware/hpm_mcl_v2/encoder/hpm_mcl_abz.h \
  ../../../../../middleware/hpm_mcl_v2/hpm_mcl_common.h \
  ../../../../../middleware/hpm_mcl_v2/hpm_mcl_cfg.h \
  ../../src/mcl_app_config.h \
  ../../../../../middleware/hpm_mcl_v2/hpm_mcl_physical.h \
  ../../../../../middleware/hpm_mcl_v2/hpm_mcl_math.h \
- ../../../../../middleware/hpm_mcl_v2/core/sensor/hpm_mcl_encoder.h \
- ../../../../../middleware/hpm_mcl_v2/core/control/hpm_mcl_filter.h \
- ../../../../../middleware/hpm_mcl_v2/core/sensor/hpm_mcl_analog.h \
- ../../../../../middleware/hpm_mcl_v2/core/control/hpm_mcl_control.h \
- ../../../../../middleware/hpm_mcl_v2/hpm_mcl_math.h \
- ../../../../../middleware/hpm_mcl_v2/core/drivers/hpm_mcl_drivers.h \
- ../../../../../middleware/hpm_mcl_v2/core/control/hpm_mcl_path_plan.h \
- ../../../../../middleware/hpm_mcl_v2/hpm_mcl_debug.h \
- ../../../../../middleware/hpm_mcl_v2/hpm_mcl_common.h \
- ../../../../../middleware/hpm_mcl_v2/drivers/hpm_mcl_hw_loop.h \
- ../../../../../middleware/hpm_mcl_v2/encoder/hpm_mcl_abz.h \
- ../../../../../middleware/hpm_mcl_v2/core/detect/hpm_mcl_detect.h \
- ../../../../../drivers/inc/hpm_dmav2_drv.h \
- ../../../../../drivers/inc/hpm_dmamux_drv.h \
- ../../../../../drivers/inc/hpm_vsc_drv.h \
- ../../../../../drivers/inc/hpm_clc_drv.h \
- ../../../../../soc/HPM6E00/HPM6E80/hpm_trgm_soc_drv.h \
- ../../../../../soc/HPM6E00/HPM6E80/hpm_soc.h \
- ../../../../../drivers/inc/hpm_qeov2_drv.h \
- ../../../../../drivers/inc/hpm_synt_drv.h
+ ../../../../../drivers/inc/hpm_qeiv2_drv.h \
+ ../../../../../soc/HPM6E00/HPM6E80/hpm_qeiv2_soc_drv.h
