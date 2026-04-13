@@ -353,46 +353,45 @@ void bdc_pwm_init(uint32_t freq_hz)
     pwmv2_enable_multi_counter_sync(MOTOR_PWM, 0x03);
     pwmv2_start_pwm_output_sync(MOTOR_PWM, 0x03);
 }
-
 void bdc_set_duty(float duty_percent)
 {
-    uint32_t duty_val, turn_on, turn_off;
+    uint32_t duty_u, duty_v, turn_on, turn_off;
 
-    uint32_t turn_on_zero  = motor_reload + 1; 
-    uint32_t turn_off_zero = 0;
+    // 限制最大占空比，预留时间给自举电容充电 (安全范围 -90% 到 90%)
+    if (duty_percent > 90.0f) duty_percent = 90.0f;
+    if (duty_percent < -90.0f) duty_percent = -90.0f;
 
-    if (duty_percent > 100.0f) duty_percent = 100.0f;
-    if (duty_percent < -100.0f) duty_percent = -100.0f;
+    float u_percent = 50.0f + (duty_percent / 2.0f);
+    float v_percent = 50.0f - (duty_percent / 2.0f);
 
     pwmv2_shadow_register_unlock(MOTOR_PWM);
 
-    if (duty_percent >= 0.0f) {
-        duty_val = (uint32_t)((motor_reload * duty_percent) / 100.0f);
-        turn_on  = (motor_reload - duty_val) / 2;
-        turn_off = (motor_reload + duty_val) / 2;
-        pwmv2_set_shadow_val(MOTOR_PWM, PWMV2_SHADOW_INDEX(1), turn_on, 0, false);
-        pwmv2_set_shadow_val(MOTOR_PWM, PWMV2_SHADOW_INDEX(2), turn_off, 0, false);
-        pwmv2_set_shadow_val(MOTOR_PWM, PWMV2_SHADOW_INDEX(3), turn_on_zero, 0, false);
-        pwmv2_set_shadow_val(MOTOR_PWM, PWMV2_SHADOW_INDEX(4), turn_off_zero, 0, false);
-    } else {
-        duty_val = (uint32_t)((motor_reload * (-duty_percent)) / 100.0f);
-        turn_on  = (motor_reload - duty_val) / 2;
-        turn_off = (motor_reload + duty_val) / 2;
+    // 计算并设置 U 相 (Channel 0)
+    duty_u = (uint32_t)((motor_reload * u_percent) / 100.0f);
+    turn_on  = (motor_reload - duty_u) / 2;
+    turn_off = (motor_reload + duty_u) / 2;
+    pwmv2_set_shadow_val(MOTOR_PWM, PWMV2_SHADOW_INDEX(1), turn_on, 0, false);
+    pwmv2_set_shadow_val(MOTOR_PWM, PWMV2_SHADOW_INDEX(2), turn_off, 0, false);
 
-        // 【关键修改】：U 相强行接地，下管常通 (0V)
-        pwmv2_set_shadow_val(MOTOR_PWM, PWMV2_SHADOW_INDEX(1), turn_on_zero, 0, false);
-        pwmv2_set_shadow_val(MOTOR_PWM, PWMV2_SHADOW_INDEX(2), turn_off_zero, 0, false);
-        
-        // V 相正常输出 PWM
-        pwmv2_set_shadow_val(MOTOR_PWM, PWMV2_SHADOW_INDEX(3), turn_on, 0, false);
-        pwmv2_set_shadow_val(MOTOR_PWM, PWMV2_SHADOW_INDEX(4), turn_off, 0, false);
-    }
+    // 计算并设置 V 相 (Channel 2)
+    duty_v = (uint32_t)((motor_reload * v_percent) / 100.0f);
+    turn_on  = (motor_reload - duty_v) / 2;
+    turn_off = (motor_reload + duty_v) / 2;
+    pwmv2_set_shadow_val(MOTOR_PWM, PWMV2_SHADOW_INDEX(3), turn_on, 0, false);
+    pwmv2_set_shadow_val(MOTOR_PWM, PWMV2_SHADOW_INDEX(4), turn_off, 0, false);
+
+    // 清理：确保没有任何强制锁定的干扰
+    pwmv2_disable_software_force(MOTOR_PWM, PWM_U_H);
+    pwmv2_disable_software_force(MOTOR_PWM, PWM_U_L);
+    pwmv2_disable_software_force(MOTOR_PWM, PWM_V_H);
+    pwmv2_disable_software_force(MOTOR_PWM, PWM_V_L);
 
     pwmv2_shadow_register_lock(MOTOR_PWM);
     pwmv2_issue_shadow_register_lock_event(MOTOR_PWM);
 }
-
 float BOC_angle;
+
+
 int main(void)
 {
     board_init();
@@ -404,13 +403,27 @@ int main(void)
     bdc_pwm_init(20000);
     motor_adc_midpoint();
 
-    while (1) {
 
-        bdc_set_duty(-30.0f);    
+    float target_duty = -15.0f; // 最终目标占空比
+    float current_duty = 0.0f;  // 从0开始
+    float step = 0.5f;          // 每次增加的步长
+
+    while (current_duty > target_duty) {
+        current_duty -= step;   // 因为是负方向，所以减去步长
+        if (current_duty < target_duty) {
+            current_duty = target_duty; // 防止超过目标值
+        }
+        bdc_set_duty(current_duty);
+        board_delay_ms(10);     // 延时10ms，决定了加速的快慢
+    }
+
+    while (1) {
+        bdc_set_duty(-15.0f);    
         BOC_angle = get_motor_angle();
+        // 因为没接编码器，这里会一直打印同一个值
         printf("%f\n", BOC_angle); 
                 
-        board_delay_ms(100); 
+        board_delay_ms(10); 
     }
     return 0;
 }
