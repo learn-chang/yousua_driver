@@ -9,7 +9,7 @@
 #include "hpm_trgm_drv.h"
 #include "hpm_adc.h"
 #include "hpm_mcl_abz.h"
-#include "hpm_l1c_drv.h"  // 新增：引入 L1 Cache 驱动
+#include "hpm_l1c_drv.h"  
 
 #if defined(HPMSOC_HAS_HPMSDK_QEI)
 #include "hpm_qei_drv.h"
@@ -31,9 +31,18 @@
 #define ADCV_INDEX 1
 #define CURRENT_SET_TIME_MS    (200)
 
-// 保护阈值：根据实际硬件和运放放大倍数设定。这里假设 ADC 偏置约 2048，阈值设为 1500 (对应极大电流)
-#define MAX_CURRENT_ADC_LIMIT  (1500) 
+// --- 电流保护阈值设定 ---
 
+// 【第一级：瞬间极端过流】 (比如碰线短路，0延迟，必须立刻断电)
+#define INSTANT_MAX_CURRENT_LIMIT  (1200) // 约 10A 
+
+// 【第二级：严重过载保护】 (比如猛烈起步或瞬间卡死，允许存在较短时间)
+#define HIGH_CURRENT_LIMIT         (900)  // 约 7.5A
+#define OVERCURRENT_TIME_TICKS_1   (1000) // 持续 1000 次中断 (50ms) 触发保护
+
+// 【第三级：持续过载保护】 (比如负荷过重导致电机缓慢发热，允许存在较长时间)
+#define CONTINUOUS_CURRENT_LIMIT   (600)  // 约 4.8A
+#define OVERCURRENT_TIME_TICKS_2   (20000)// 持续 20000 次中断 (1秒) 触发保护
 #if defined(HPMSOC_HAS_HPMSDK_QEI)
 #define BLDC_MOTOR_QEI_BASE    BOARD_BLDC_QEI_BASE
 #endif
@@ -43,7 +52,7 @@
 
 /* --- 全局变量 --- */
 uint32_t motor_reload; 
-volatile bool motor_fault = false; // 新增：电机故障锁死标志
+volatile bool motor_fault = false; 
 
 /* ADC DMA 接收缓存 */
 volatile ATTR_PLACE_AT_FAST_RAM_WITH_ALIGNMENT(ADC_SOC_DMA_ADDR_ALIGNMENT) uint32_t adc_buff[3][BOARD_BLDC_ADC_PMT_DMA_SIZE_IN_4BYTES];
@@ -119,9 +128,6 @@ float get_motor_angle(void)
     return theta;
 }
 
-/* =======================================================
- * 2. ADC 采样与触发矩阵初始化
- * ======================================================= */
 void init_trigger_mux(TRGM_Type * ptr)
 {
     trgm_output_t trgm_output_cfg;
@@ -231,16 +237,12 @@ void adc_init(void)
     hpm_adc_enable_interrupts(&hpm_adc_u, BOARD_BLDC_ADC_TRIG_FLAG);
 }
 
-// 采集 ADC 零点偏移量 (包含 Cache 刷新优化)
 void motor_adc_midpoint(void)
 {
     uint32_t adc_u_sum = 0;
     uint32_t adc_v_sum = 0;
     uint32_t times = 0;
-
-    printf("Calibrating ADC Midpoint...\n");
     do {
-        // 优化：刷新 D-Cache，确保读到的不是旧数据
         if (l1c_dc_is_enabled()) {
             l1c_dc_invalidate((uint32_t)adc_buff, sizeof(adc_buff));
         }
@@ -256,10 +258,8 @@ void motor_adc_midpoint(void)
     
     adc_u_midpoint = adc_u_sum / CURRENT_SET_TIME_MS;
     adc_v_midpoint = adc_v_sum / CURRENT_SET_TIME_MS;
-    printf("ADC Calibration Done: U_mid = %d, V_mid = %d\n", adc_u_midpoint, adc_v_midpoint);
 }
 
-// 获取电流，读取前需要确保已在调用处执行过 Cache 刷新
 int32_t get_current_u(void) {
     return MCL_GET_ADC_12BIT_VALID_DATA(adc_buff[ADCU_INDEX][BOARD_BLDC_ADC_TRG*4]) - adc_u_midpoint;
 }
@@ -267,9 +267,6 @@ int32_t get_current_v(void) {
     return MCL_GET_ADC_12BIT_VALID_DATA(adc_buff[ADCV_INDEX][BOARD_BLDC_ADC_TRG*4]) - adc_v_midpoint;
 }
 
-/* =======================================================
- * 3. BDC PWM 初始化与占空比设置
- * ======================================================= */
 void bdc_pwm_init(uint32_t freq_hz)
 {
     uint32_t bus_freq = clock_get_frequency(MOTOR_PWM_CLOCK_NAME);
@@ -394,17 +391,23 @@ typedef struct {
 
 MT_Speed_Calc_t mt_calc = {0.0f, 0.0f, 0.0f, 0.0f};
 
+volatile float motor_position_rad = 0.0f;
+
 float calculate_mt_speed(MT_Speed_Calc_t *mt, float current_theta, float dt)
 {
     float current_speed;
     float theta_delta = current_theta - mt->theta_last;
+
     if (theta_delta > MCL_PI) {
         theta_delta -= (2.0f * MCL_PI);
     } else if (theta_delta < -MCL_PI) {
         theta_delta += (2.0f * MCL_PI);
     }
+    motor_position_rad += theta_delta; 
+
     mt->ts_sigma += dt;
     mt->theta_sigma += theta_delta;
+    
     if (current_theta != mt->theta_last) {
         current_speed = mt->theta_sigma / mt->ts_sigma;
         mt->ts_sigma = 0.0f;
@@ -422,7 +425,6 @@ float calculate_mt_speed(MT_Speed_Calc_t *mt, float current_theta, float dt)
     return current_speed;
 }
 
-/* PID 控制器结构体 */
 typedef struct {
     float kp;
     float ki;
@@ -431,22 +433,14 @@ typedef struct {
     float integral_limit;
     float output_limit;
     float last_error;
-    float last_output; // 新增：保存上次输出值用于积分抗饱和
+    float last_output; 
 } PID_Controller_t;
 
-PID_Controller_t speed_pid = {
-    .kp = 0.8f, .ki = 0.05f, .kd = 0.0f,
-    .integral = 0.0f, .integral_limit = 50.0f, .output_limit = 90.0f,
-    .last_error = 0.0f, .last_output = 0.0f
-};
-
-// 优化：PID 动态抗积分饱和机制
 float PID_Compute(PID_Controller_t *pid, float target, float current)
 {
     float error = target - current;
     float p_out = pid->kp * error;
 
-    // 抗积分饱和判断：如果输出已达极限，且当前误差仍在试图往同一方向推动，则停止积分
     bool is_clamped = (pid->last_output >= pid->output_limit && error > 0) ||
                       (pid->last_output <= -pid->output_limit && error < 0);
     
@@ -469,15 +463,28 @@ float PID_Compute(PID_Controller_t *pid, float target, float current)
     return output;
 }
 
-/* =======================================================
- * 4. 闭环控制与中断服务
- * ======================================================= */
-volatile float target_speed_rad_s = 0.0f; 
-volatile float current_duty = 0.0f;       
+volatile float target_position_rad = 0.0f; // 目标位置 (单位: 弧度)
+volatile float target_speed_rad_s = 0.0f;  // 目标速度 (内环设定值)
+volatile float current_duty = 0.0f;        
 volatile float motor_speed_rad_s = 0.0f;  
-volatile uint32_t isr_run_count = 0;      
+
+PID_Controller_t pos_pid = {
+    .kp = 2.5f, .ki = 0.0f, .kd = 0.1f, 
+    .integral = 0.0f, .integral_limit = 0.0f, 
+    .output_limit = 40.0f, 
+    .last_error = 0.0f, .last_output = 0.0f
+};
+
+PID_Controller_t speed_pid = {
+    .kp = 0.8f, .ki = 0.05f, .kd = 0.0f,
+    .integral = 0.0f, .integral_limit = 50.0f, .output_limit = 90.0f,
+    .last_error = 0.0f, .last_output = 0.0f
+};
+
 
 SDK_DECLARE_EXT_ISR_M(BOARD_BLDC_ADC_IRQn, isr_adc)
+
+float current_v,current_u;
 void isr_adc(void)
 {
     uint32_t status = hpm_adc_get_status_flags(&hpm_adc_u);
@@ -487,43 +494,76 @@ void isr_adc(void)
         if (l1c_dc_is_enabled()) {
             l1c_dc_invalidate((uint32_t)adc_buff, sizeof(adc_buff));
         }
-
-        // 优化 2：硬件级别的软件过流保护
         int32_t curr_u = get_current_u();
         int32_t curr_v = get_current_v();
-        if (abs(curr_u) > MAX_CURRENT_ADC_LIMIT || abs(curr_v) > MAX_CURRENT_ADC_LIMIT) {
-            bdc_set_duty(0.0f);   // 强制关闭 PWM 输出
-            motor_fault = true;   // 锁死控制器状态
-            return;               // 退出中断，不执行速度控制
+        current_v = curr_v;
+        current_u = curr_u;
+
+        int32_t max_curr = (abs(curr_u) > abs(curr_v)) ? abs(curr_u) : abs(curr_v);
+     if (max_curr > INSTANT_MAX_CURRENT_LIMIT) 
+        {
+            bdc_set_duty(0.0f);
+            motor_fault = true;
+            return;
+        }
+
+        static uint32_t overload_counter_fast = 0; 
+        
+        if (max_curr > HIGH_CURRENT_LIMIT) 
+        {
+            overload_counter_fast++;
+            if (overload_counter_fast > OVERCURRENT_TIME_TICKS_1) 
+            {
+                bdc_set_duty(0.0f);   
+                motor_fault = true;   
+                return;  
+            }
+        } 
+        else 
+        {
+            if (overload_counter_fast > 0) overload_counter_fast--; 
+        }
+
+
+
+        static uint32_t overload_counter_slow = 0;       
+        if (max_curr > CONTINUOUS_CURRENT_LIMIT) 
+        {
+            overload_counter_slow++;
+            if (overload_counter_slow > OVERCURRENT_TIME_TICKS_2) 
+            {
+                bdc_set_duty(0.0f);   
+                motor_fault = true;   
+                return;  
+            }
+        } 
+        else 
+        {
+            if (overload_counter_slow > 0) overload_counter_slow--; 
         }
 
         if (!motor_fault) {
             float raw_speed = calculate_mt_speed(&mt_calc, get_motor_angle(), 0.00005f);
             motor_speed_rad_s = (motor_speed_rad_s * 0.7f) + (raw_speed * 0.3f);
-           
+            
             static uint16_t speed_loop_div = 0;
-            if (++speed_loop_div >= 20) {
+            static uint16_t pos_loop_div = 0; 
+            
+            if (++speed_loop_div >= 20) { 
                 speed_loop_div = 0;
+                
+                if (++pos_loop_div >= 10) 
+                {
+                    pos_loop_div = 0;
+                    target_speed_rad_s = PID_Compute(&pos_pid, target_position_rad, motor_position_rad);
+                }
                 current_duty = PID_Compute(&speed_pid, target_speed_rad_s, motor_speed_rad_s);
+                
                 bdc_set_duty(current_duty);
             }
         }
-        isr_run_count++;
     }
 }
-
-// 通用斜坡给定函数 (双向软启动优化)
-void ramp_target_speed(float final_target, float step) {
-    if (fabs(target_speed_rad_s - final_target) <= step) {
-        target_speed_rad_s = final_target;
-    } else if (target_speed_rad_s < final_target) {
-        target_speed_rad_s += step;
-    } else {
-        target_speed_rad_s -= step;
-    }
-}
-
-float BOC_angle;
 
 int main(void)
 {
@@ -538,30 +578,31 @@ int main(void)
     board_delay_ms(50); 
     
     motor_adc_midpoint();
+    float initial_theta = get_motor_angle();// 1. 先读一次当前真实角度
+    mt_calc.theta_last = initial_theta;
+    mt_calc.speed_last = 0.0f;
+    mt_calc.theta_sigma = 0.0f;
+    mt_calc.ts_sigma = 0.0f;
 
     speed_pid.integral = 0.0f;
     speed_pid.last_error = 0.0f;
-    speed_pid.last_output = 0.0f;
-
+    pos_pid.integral = 0.0f;
+    pos_pid.last_error = 0.0f;
+    motor_position_rad = 0.0f; // 初始化上电位置为绝对 0 点
+    
     intc_m_enable_irq_with_priority(BOARD_BLDC_ADC_IRQn, 1);
-    float final_target_speed = -25.0f; 
-    target_speed_rad_s = 0.0f;
+    target_position_rad = 10.0f * 2.0f * MCL_PI; 
 
     while (1) {
-        if (!motor_fault) {
-            ramp_target_speed(final_target_speed, 0.5f);
-        }
-        BOC_angle = get_motor_angle();
-        
         if (motor_fault) 
         {
             printf("FAULT: Overcurrent Detected! System Locked.\n");
         } 
         else
         {
-            printf("%f, %f, %f,%f\n",BOC_angle, motor_speed_rad_s, target_speed_rad_s, current_duty);              
-        }
-        board_delay_ms(100);
+            printf("%f, %f, %f, %f,%f,%f\n",motor_position_rad, target_position_rad, motor_speed_rad_s, current_duty,current_v,current_u);                
+        }            
+         board_delay_ms(50);
     }
     return 0;
 }
