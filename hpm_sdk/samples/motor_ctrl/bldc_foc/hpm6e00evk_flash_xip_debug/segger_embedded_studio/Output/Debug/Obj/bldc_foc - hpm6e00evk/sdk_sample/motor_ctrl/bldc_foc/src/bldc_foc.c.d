@@ -116,5 +116,6 @@ Output/Debug/Obj/bldc_foc\ -\ hpm6e00evk/sdk_sample/motor_ctrl/bldc_foc/src/bldc
  ../../src/mcl_app_config.h \
  ../../../../../middleware/hpm_mcl_v2/hpm_mcl_physical.h \
  ../../../../../middleware/hpm_mcl_v2/hpm_mcl_math.h \
+ ../../../../../arch/riscv/l1c/hpm_l1c_drv.h \
  ../../../../../drivers/inc/hpm_qeiv2_drv.h \
  ../../../../../soc/HPM6E00/HPM6E80/hpm_qeiv2_soc_drv.h

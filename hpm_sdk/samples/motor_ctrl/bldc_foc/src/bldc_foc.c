@@ -9,6 +9,7 @@
 #include "hpm_trgm_drv.h"
 #include "hpm_adc.h"
 #include "hpm_mcl_abz.h"
+#include "hpm_l1c_drv.h"  // 新增：引入 L1 Cache 驱动
 
 #if defined(HPMSOC_HAS_HPMSDK_QEI)
 #include "hpm_qei_drv.h"
@@ -30,6 +31,9 @@
 #define ADCV_INDEX 1
 #define CURRENT_SET_TIME_MS    (200)
 
+// 保护阈值：根据实际硬件和运放放大倍数设定。这里假设 ADC 偏置约 2048，阈值设为 1500 (对应极大电流)
+#define MAX_CURRENT_ADC_LIMIT  (1500) 
+
 #if defined(HPMSOC_HAS_HPMSDK_QEI)
 #define BLDC_MOTOR_QEI_BASE    BOARD_BLDC_QEI_BASE
 #endif
@@ -39,6 +43,7 @@
 
 /* --- 全局变量 --- */
 uint32_t motor_reload; 
+volatile bool motor_fault = false; // 新增：电机故障锁死标志
 
 /* ADC DMA 接收缓存 */
 volatile ATTR_PLACE_AT_FAST_RAM_WITH_ALIGNMENT(ADC_SOC_DMA_ADDR_ALIGNMENT) uint32_t adc_buff[3][BOARD_BLDC_ADC_PMT_DMA_SIZE_IN_4BYTES];
@@ -92,12 +97,9 @@ void qei_init(void)
 void qei_init(void)
 {
     qeiv2_mode_config_t mode_config = {0};
-
     init_qei_trgm_pins();
-
     qeiv2_config_filter(BLDC_MOTOR_QEI_BASE, qeiv2_filter_phase_a, false, qeiv2_filter_mode_delay, true, 100);
     qeiv2_config_filter(BLDC_MOTOR_QEI_BASE, qeiv2_filter_phase_b, false, qeiv2_filter_mode_delay, true, 100);
-
     mode_config.work_mode = qeiv2_work_mode_abz;
     mode_config.spd_tmr_content_sel = qeiv2_spd_tmr_as_spd_tm;
     mode_config.z_count_inc_mode = qeiv2_z_count_inc_on_phase_count_max;
@@ -109,11 +111,9 @@ void qei_init(void)
 }
 #endif
 
-// 获取编码器角度 (弧度)
 float get_motor_angle(void)
 {
     float theta = 0;
-    // 【已修正】：去掉了原厂代码里的负号，确保方向一致
     hpm_mcl_abz_get_theta(BLDC_MOTOR_QEI_BASE, BOARD_BLDC_QEI_FOC_PHASE_COUNT_PER_REV,
                           ((MCL_PI * 2) / BOARD_BLDC_QEI_FOC_PHASE_COUNT_PER_REV), &theta);
     return theta;
@@ -218,7 +218,7 @@ void adc_init(void)
 #endif
 
     init_trigger_mux(BOARD_BLDCPWM_TRGM);
-    init_trigger_cfg(BOARD_BLDC_ADC_TRG, false); // 关闭中断，依靠 DMA
+    init_trigger_cfg(BOARD_BLDC_ADC_TRG, true); // 依靠 DMA
 
 #if BOARD_BLDC_ADC_MODULE == ADCX_MODULE_ADC16
     adc16_enable_pmt_queue(BOARD_BLDC_ADC_U_BASE, BOARD_BLDC_ADC_TRG);
@@ -227,9 +227,11 @@ void adc_init(void)
 
     hpm_adc_init_pmt_dma(&hpm_adc_u, core_local_mem_to_sys_address(BOARD_RUNNING_CORE, (uint32_t)adc_buff[ADCU_INDEX]));
     hpm_adc_init_pmt_dma(&hpm_adc_v, core_local_mem_to_sys_address(BOARD_RUNNING_CORE, (uint32_t)adc_buff[ADCV_INDEX]));
+
+    hpm_adc_enable_interrupts(&hpm_adc_u, BOARD_BLDC_ADC_TRIG_FLAG);
 }
 
-// 采集 ADC 零点偏移量
+// 采集 ADC 零点偏移量 (包含 Cache 刷新优化)
 void motor_adc_midpoint(void)
 {
     uint32_t adc_u_sum = 0;
@@ -238,6 +240,11 @@ void motor_adc_midpoint(void)
 
     printf("Calibrating ADC Midpoint...\n");
     do {
+        // 优化：刷新 D-Cache，确保读到的不是旧数据
+        if (l1c_dc_is_enabled()) {
+            l1c_dc_invalidate((uint32_t)adc_buff, sizeof(adc_buff));
+        }
+        
         adc_u_sum += MCL_GET_ADC_12BIT_VALID_DATA(adc_buff[0][BOARD_BLDC_ADC_TRG*4]);
         adc_v_sum += MCL_GET_ADC_12BIT_VALID_DATA(adc_buff[1][BOARD_BLDC_ADC_TRG*4]);
         times++;
@@ -246,12 +253,13 @@ void motor_adc_midpoint(void)
             break;
         }
     } while (1);
+    
     adc_u_midpoint = adc_u_sum / CURRENT_SET_TIME_MS;
     adc_v_midpoint = adc_v_sum / CURRENT_SET_TIME_MS;
     printf("ADC Calibration Done: U_mid = %d, V_mid = %d\n", adc_u_midpoint, adc_v_midpoint);
 }
 
-// 获取 U相 和 V相 的实际电流 (ADC 采样值 - 零点偏移)
+// 获取电流，读取前需要确保已在调用处执行过 Cache 刷新
 int32_t get_current_u(void) {
     return MCL_GET_ADC_12BIT_VALID_DATA(adc_buff[ADCU_INDEX][BOARD_BLDC_ADC_TRG*4]) - adc_u_midpoint;
 }
@@ -272,7 +280,6 @@ void bdc_pwm_init(uint32_t freq_hz)
     pwmv2_cmp_config_t cmp_cfg[2] = {0};
     pwmv2_pair_config_t pwm_cfg = {0};
 
-    // 配置比较器参数 (U相 和 V相)
     cmp_cfg[0].cmp = motor_reload; 
     cmp_cfg[0].enable_half_cmp = false;
     cmp_cfg[0].enable_hrcmp = false;
@@ -303,17 +310,12 @@ void bdc_pwm_init(uint32_t freq_hz)
     pwmv2_disable_counter(MOTOR_PWM, pwm_counter_1); 
     pwmv2_reset_counter(MOTOR_PWM, pwm_counter_1);  
 
-    // 绑定 U 相 (Channel 0)
     pwmv2_setup_waveform_in_pair(MOTOR_PWM, pwm_channel_0, &pwm_cfg, PWMV2_CMP_INDEX(0), &cmp_cfg[0], 2);
     
-    // 绑定 V 相 (Channel 2)
     cmp_cfg[0].cmp_source_index = PWMV2_SHADOW_INDEX(3);
     cmp_cfg[1].cmp_source_index = PWMV2_SHADOW_INDEX(4);
     pwmv2_setup_waveform_in_pair(MOTOR_PWM, pwm_channel_2, &pwm_cfg, PWMV2_CMP_INDEX(4), &cmp_cfg[0], 2);
 
-    // ==========================================
-    // 硬件触发 ADC 采样 (绑定到 SHADOW 9)
-    // ==========================================
     pwmv2_select_cmp_source(MOTOR_PWM, BOARD_BLDCPWM_CMP_TRIG_CMP, cmp_value_from_shadow_val, PWMV2_SHADOW_INDEX(9));
     pwmv2_set_trigout_cmp_index(MOTOR_PWM, BOARD_BLDC_PWM_TRIG_OUT_CHN, BOARD_BLDCPWM_CMP_TRIG_CMP);
     pwmv2_cmp_select_counter(MOTOR_PWM, BOARD_BLDCPWM_CMP_TRIG_CMP, pwm_counter_0);
@@ -321,7 +323,6 @@ void bdc_pwm_init(uint32_t freq_hz)
     pwmv2_shadow_register_unlock(MOTOR_PWM);
     pwmv2_set_shadow_val(MOTOR_PWM, PWMV2_SHADOW_INDEX(0), motor_reload, 0, false);
     
-    // 【已修正】：默认占空比 0，上电瞬间死死拉低(下管导通)，绝不悬空！
     uint32_t turn_on_zero  = motor_reload + 1; 
     uint32_t turn_off_zero = 0;
     pwmv2_set_shadow_val(MOTOR_PWM, PWMV2_SHADOW_INDEX(1), turn_on_zero, 0, false); 
@@ -329,9 +330,7 @@ void bdc_pwm_init(uint32_t freq_hz)
     pwmv2_set_shadow_val(MOTOR_PWM, PWMV2_SHADOW_INDEX(3), turn_on_zero, 0, false); 
     pwmv2_set_shadow_val(MOTOR_PWM, PWMV2_SHADOW_INDEX(4), turn_off_zero, 0, false); 
     
-    // 设置 ADC 触发时刻（设为 1，即 PWM 周期起点的瞬间采样，此时无开关噪声）
     pwmv2_set_shadow_val(MOTOR_PWM, PWMV2_SHADOW_INDEX(9), 1, 0, false);
-
     pwmv2_shadow_register_lock(MOTOR_PWM);
 
     pwmv2_counter_select_data_offset_from_shadow_value(MOTOR_PWM, pwm_counter_0, PWMV2_SHADOW_INDEX(0));
@@ -349,15 +348,14 @@ void bdc_pwm_init(uint32_t freq_hz)
     pwmv2_disable_software_force(MOTOR_PWM, PWM_V_H);
     pwmv2_disable_software_force(MOTOR_PWM, PWM_V_L);
 
-    // 同步启动 Counter 0 和 Counter 1
     pwmv2_enable_multi_counter_sync(MOTOR_PWM, 0x03);
     pwmv2_start_pwm_output_sync(MOTOR_PWM, 0x03);
 }
+
 void bdc_set_duty(float duty_percent)
 {
     uint32_t duty_u, duty_v, turn_on, turn_off;
 
-    // 限制最大占空比，预留时间给自举电容充电 (安全范围 -90% 到 90%)
     if (duty_percent > 90.0f) duty_percent = 90.0f;
     if (duty_percent < -90.0f) duty_percent = -90.0f;
 
@@ -366,21 +364,18 @@ void bdc_set_duty(float duty_percent)
 
     pwmv2_shadow_register_unlock(MOTOR_PWM);
 
-    // 计算并设置 U 相 (Channel 0)
     duty_u = (uint32_t)((motor_reload * u_percent) / 100.0f);
     turn_on  = (motor_reload - duty_u) / 2;
     turn_off = (motor_reload + duty_u) / 2;
     pwmv2_set_shadow_val(MOTOR_PWM, PWMV2_SHADOW_INDEX(1), turn_on, 0, false);
     pwmv2_set_shadow_val(MOTOR_PWM, PWMV2_SHADOW_INDEX(2), turn_off, 0, false);
 
-    // 计算并设置 V 相 (Channel 2)
     duty_v = (uint32_t)((motor_reload * v_percent) / 100.0f);
     turn_on  = (motor_reload - duty_v) / 2;
     turn_off = (motor_reload + duty_v) / 2;
     pwmv2_set_shadow_val(MOTOR_PWM, PWMV2_SHADOW_INDEX(3), turn_on, 0, false);
     pwmv2_set_shadow_val(MOTOR_PWM, PWMV2_SHADOW_INDEX(4), turn_off, 0, false);
 
-    // 清理：确保没有任何强制锁定的干扰
     pwmv2_disable_software_force(MOTOR_PWM, PWM_U_H);
     pwmv2_disable_software_force(MOTOR_PWM, PWM_U_L);
     pwmv2_disable_software_force(MOTOR_PWM, PWM_V_H);
@@ -389,8 +384,146 @@ void bdc_set_duty(float duty_percent)
     pwmv2_shadow_register_lock(MOTOR_PWM);
     pwmv2_issue_shadow_register_lock_event(MOTOR_PWM);
 }
-float BOC_angle;
 
+typedef struct {
+    float theta_last;
+    float speed_last;
+    float theta_sigma;
+    float ts_sigma;
+} MT_Speed_Calc_t;
+
+MT_Speed_Calc_t mt_calc = {0.0f, 0.0f, 0.0f, 0.0f};
+
+float calculate_mt_speed(MT_Speed_Calc_t *mt, float current_theta, float dt)
+{
+    float current_speed;
+    float theta_delta = current_theta - mt->theta_last;
+    if (theta_delta > MCL_PI) {
+        theta_delta -= (2.0f * MCL_PI);
+    } else if (theta_delta < -MCL_PI) {
+        theta_delta += (2.0f * MCL_PI);
+    }
+    mt->ts_sigma += dt;
+    mt->theta_sigma += theta_delta;
+    if (current_theta != mt->theta_last) {
+        current_speed = mt->theta_sigma / mt->ts_sigma;
+        mt->ts_sigma = 0.0f;
+        mt->theta_sigma = 0.0f;
+    } else {
+        current_speed = mt->speed_last;
+        if (mt->ts_sigma > 0.05f) { 
+            current_speed = 0.0f;
+            mt->ts_sigma = 0.0f;
+            mt->theta_sigma = 0.0f;
+        }
+    }
+    mt->speed_last = current_speed;
+    mt->theta_last = current_theta;
+    return current_speed;
+}
+
+/* PID 控制器结构体 */
+typedef struct {
+    float kp;
+    float ki;
+    float kd;
+    float integral;
+    float integral_limit;
+    float output_limit;
+    float last_error;
+    float last_output; // 新增：保存上次输出值用于积分抗饱和
+} PID_Controller_t;
+
+PID_Controller_t speed_pid = {
+    .kp = 0.8f, .ki = 0.05f, .kd = 0.0f,
+    .integral = 0.0f, .integral_limit = 50.0f, .output_limit = 90.0f,
+    .last_error = 0.0f, .last_output = 0.0f
+};
+
+// 优化：PID 动态抗积分饱和机制
+float PID_Compute(PID_Controller_t *pid, float target, float current)
+{
+    float error = target - current;
+    float p_out = pid->kp * error;
+
+    // 抗积分饱和判断：如果输出已达极限，且当前误差仍在试图往同一方向推动，则停止积分
+    bool is_clamped = (pid->last_output >= pid->output_limit && error > 0) ||
+                      (pid->last_output <= -pid->output_limit && error < 0);
+    
+    if (!is_clamped) {
+        pid->integral += (pid->ki * error);
+    }
+
+    if (pid->integral > pid->integral_limit) pid->integral = pid->integral_limit;
+    if (pid->integral < -pid->integral_limit) pid->integral = -pid->integral_limit;
+    
+    float d_out = pid->kd * (error - pid->last_error);
+    pid->last_error = error;
+
+    float output = p_out + pid->integral + d_out;
+
+    if (output > pid->output_limit)  output = pid->output_limit;
+    if (output < -pid->output_limit) output = -pid->output_limit;
+
+    pid->last_output = output;
+    return output;
+}
+
+/* =======================================================
+ * 4. 闭环控制与中断服务
+ * ======================================================= */
+volatile float target_speed_rad_s = 0.0f; 
+volatile float current_duty = 0.0f;       
+volatile float motor_speed_rad_s = 0.0f;  
+volatile uint32_t isr_run_count = 0;      
+
+SDK_DECLARE_EXT_ISR_M(BOARD_BLDC_ADC_IRQn, isr_adc)
+void isr_adc(void)
+{
+    uint32_t status = hpm_adc_get_status_flags(&hpm_adc_u);
+    if (status & BOARD_BLDC_ADC_TRIG_FLAG) 
+    {
+        hpm_adc_clear_status_flags(&hpm_adc_u, BOARD_BLDC_ADC_TRIG_FLAG);
+        if (l1c_dc_is_enabled()) {
+            l1c_dc_invalidate((uint32_t)adc_buff, sizeof(adc_buff));
+        }
+
+        // 优化 2：硬件级别的软件过流保护
+        int32_t curr_u = get_current_u();
+        int32_t curr_v = get_current_v();
+        if (abs(curr_u) > MAX_CURRENT_ADC_LIMIT || abs(curr_v) > MAX_CURRENT_ADC_LIMIT) {
+            bdc_set_duty(0.0f);   // 强制关闭 PWM 输出
+            motor_fault = true;   // 锁死控制器状态
+            return;               // 退出中断，不执行速度控制
+        }
+
+        if (!motor_fault) {
+            float raw_speed = calculate_mt_speed(&mt_calc, get_motor_angle(), 0.00005f);
+            motor_speed_rad_s = (motor_speed_rad_s * 0.7f) + (raw_speed * 0.3f);
+           
+            static uint16_t speed_loop_div = 0;
+            if (++speed_loop_div >= 20) {
+                speed_loop_div = 0;
+                current_duty = PID_Compute(&speed_pid, target_speed_rad_s, motor_speed_rad_s);
+                bdc_set_duty(current_duty);
+            }
+        }
+        isr_run_count++;
+    }
+}
+
+// 通用斜坡给定函数 (双向软启动优化)
+void ramp_target_speed(float final_target, float step) {
+    if (fabs(target_speed_rad_s - final_target) <= step) {
+        target_speed_rad_s = final_target;
+    } else if (target_speed_rad_s < final_target) {
+        target_speed_rad_s += step;
+    } else {
+        target_speed_rad_s -= step;
+    }
+}
+
+float BOC_angle;
 
 int main(void)
 {
@@ -401,29 +534,34 @@ int main(void)
     qei_init();
     
     bdc_pwm_init(20000);
+    bdc_set_duty(0.0f);     
+    board_delay_ms(50); 
+    
     motor_adc_midpoint();
 
+    speed_pid.integral = 0.0f;
+    speed_pid.last_error = 0.0f;
+    speed_pid.last_output = 0.0f;
 
-    float target_duty = -15.0f; // 最终目标占空比
-    float current_duty = 0.0f;  // 从0开始
-    float step = 0.5f;          // 每次增加的步长
-
-    while (current_duty > target_duty) {
-        current_duty -= step;   // 因为是负方向，所以减去步长
-        if (current_duty < target_duty) {
-            current_duty = target_duty; // 防止超过目标值
-        }
-        bdc_set_duty(current_duty);
-        board_delay_ms(10);     // 延时10ms，决定了加速的快慢
-    }
+    intc_m_enable_irq_with_priority(BOARD_BLDC_ADC_IRQn, 1);
+    float final_target_speed = -25.0f; 
+    target_speed_rad_s = 0.0f;
 
     while (1) {
-        bdc_set_duty(-15.0f);    
+        if (!motor_fault) {
+            ramp_target_speed(final_target_speed, 0.5f);
+        }
         BOC_angle = get_motor_angle();
-        // 因为没接编码器，这里会一直打印同一个值
-        printf("%f\n", BOC_angle); 
-                
-        board_delay_ms(10); 
+        
+        if (motor_fault) 
+        {
+            printf("FAULT: Overcurrent Detected! System Locked.\n");
+        } 
+        else
+        {
+            printf("%f, %f, %f,%f\n",BOC_angle, motor_speed_rad_s, target_speed_rad_s, current_duty);              
+        }
+        board_delay_ms(100);
     }
     return 0;
 }
