@@ -67,3 +67,5 @@ The menu bar supports setting both English and Chinese languages and provides ac
   - Next, verify that the file path is correctly specified in CMakeLists.txt, as an incorrect path may cause the file to be missing.
   - Then, ensure that the file path length complies with the Windows file path length limit. The file may fail to be read if the directory path exceeds Windows' path length limitation. If the file path that caused the compilation failure is too long, try shortening the directory hierarchy of SDK_ENV to keep the path as concise as possible. After that, recheck whether the compilation can proceed successfully.
 # yousua_driver
+#   E t h e r c a t - m a s t e r  
+ 
